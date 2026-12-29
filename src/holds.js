@@ -23,36 +23,49 @@ export async function createHold(db, body, now) {
   if (!body || typeof body !== 'object' || typeof body.slotId !== 'string') {
     throw new ApiError(400, 'INVALID_INPUT', 'slotId is required.');
   }
+
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   if (name.length < 2 || name.length > 40) {
     throw new ApiError(400, 'INVALID_INPUT', 'Please give a name of 2 to 40 characters.');
   }
+
   const phone = normalisePhone(body.phone);
   if (!phone) throw new ApiError(400, 'INVALID_PHONE', 'Please give a valid 10-digit Indian mobile number.');
 
   const slot = parseSlotId(body.slotId);
   if (!slot || !slotExists(slot)) throw new ApiError(404, 'NO_SUCH_SLOT', 'There is no such slot.');
+
   if (slotStartMs(slot.date, slot.hour) - now < MIN_NOTICE_MS) {
     throw new ApiError(422, 'TOO_SOON', 'Slots must be booked at least 60 minutes before they start.');
   }
+
   if (daysBetween(istParts(now).date, slot.date) > MAX_DAYS_AHEAD) {
     throw new ApiError(422, 'TOO_FAR', 'Slots can be booked up to 14 days ahead.');
   }
 
-  const active = db.prepare(`SELECT COUNT(*) AS n FROM holds WHERE phone = ? AND status = 'active'`).get(phone).n;
+  const active = db.prepare(
+    `SELECT COUNT(*) AS n FROM holds WHERE phone = ? AND status = 'active'`
+  ).get(phone).n;
+
   if (active >= MAX_ACTIVE_HOLDS) {
     throw new ApiError(409, 'HOLD_LIMIT', 'You already hold 2 slots. Confirm or release one first.');
   }
-  const taken = db.prepare(`SELECT id FROM holds WHERE slot_id = ? AND status IN ('active', 'confirmed')`).get(slot.slotId);
-  if (taken) throw new ApiError(409, 'SLOT_TAKEN', 'Someone else is holding or has booked this slot.');
 
   const amountPaise = await priceFor(slot.pitch, slot.date, slot.hour);
   const id = randomUUID();
   const expiresAt = now + HOLD_MS;
-  db.prepare(
-    `INSERT INTO holds (id, slot_id, pitch_id, phone, name, amount_paise, status, created_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
-  ).run(id, slot.slotId, slot.pitch.id, phone, name, amountPaise, now, expiresAt);
+
+  try {
+    db.prepare(
+      `INSERT INTO holds (id, slot_id, pitch_id, phone, name, amount_paise, status, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)`
+    ).run(id, slot.slotId, slot.pitch.id, phone, name, amountPaise, now, expiresAt);
+  } catch (err) {
+    if (err.code === 'ERR_SQLITE_ERROR' && /UNIQUE constraint failed/.test(err.message)) {
+      throw new ApiError(409, 'SLOT_TAKEN', 'Someone else is holding or has booked this slot.');
+    }
+    throw err;
+  }
   return { holdId: id, slotId: slot.slotId, amountPaise, expiresAt: toIstIso(expiresAt) };
 }
 
